@@ -52,6 +52,7 @@ const messages = {
     invalidTarget: `請輸入 1 到 ${MAX_TARGET_PRICE.toLocaleString()} 之間的整數金額。`,
     updated: "目標價已更新。",
     cancelled: "訂閱已取消，降價通知會持續到有效期結束。",
+    cancelledNow: "訂閱已取消，降價通知已停止，之後不會再扣款。",
     confirming: "正在等待綠界確認付款，通常只需幾秒鐘，請勿重複付款。",
     confirmed: "付款成功，已開始追蹤。票價達標時會寄 Email 通知你。",
     confirmLate: "綠界尚未回傳付款結果。若你已完成付款，請稍後重新整理頁面，不要重複付款。",
@@ -70,6 +71,7 @@ const messages = {
     invalidTarget: `Enter a whole amount from 1 to ${MAX_TARGET_PRICE.toLocaleString()}.`,
     updated: "Target fare updated.",
     cancelled: "Subscription cancelled. Alerts continue until the paid period ends.",
+    cancelledNow: "Subscription cancelled. Alerts have stopped and you won’t be charged again.",
     confirming:
       "Waiting for ECPay to confirm your payment. This usually takes a few seconds; please don’t pay again.",
     confirmed: "Payment confirmed. We’ll email you when a fare meets your target.",
@@ -90,13 +92,26 @@ function errorKey(error: unknown): MessageKey {
   return "unknown";
 }
 
+function isPast(value?: string) {
+  return new Date(value ?? "").getTime() < Date.now();
+}
+
+/** The stored status plus what the calendar says about it. */
 function subscriptionState(subscription?: Subscription) {
   const state = subscription?.subscription_status ?? "expired";
-  if (state !== "cancelled") return state;
+  if (state === "active") {
+    if (isPast(subscription?.grace_period_end)) return "lapsed";
+    return isPast(subscription?.current_period_end) ? "past_due" : "active";
+  }
   // The backend marks a cancelled route as expired only on its next fare check.
-  const end = new Date(subscription?.current_period_end ?? "").getTime();
-  return end >= Date.now() ? "cancelled" : "expired";
+  if (state === "cancelled" && !(new Date(subscription?.current_period_end ?? "") >= new Date())) {
+    return "expired";
+  }
+  return state;
 }
+
+/** ECPay may still charge these, so they can be cancelled. */
+const cancellable = new Set(["active", "past_due", "lapsed"]);
 
 function byRoute(items: Subscription[]): Partial<Record<RouteKey, Subscription>> {
   return Object.fromEntries(items.map((item) => [item.route, item]));
@@ -156,6 +171,8 @@ export default function AppShell() {
         retry: "重新載入",
         activeBadge: "追蹤中",
         pendingBadge: "待付款",
+        pastDueBadge: "待續扣",
+        lapsedBadge: "已暫停",
         cancelledBadge: "已取消",
         expiredBadge: "已結束",
         target: "目標票價",
@@ -163,6 +180,9 @@ export default function AppShell() {
         unavailable: "無法取得狀態",
         tracking: (target: number) => `目前目標價：NT$${target.toLocaleString()}`,
         pending: "完成付款後才會開始通知",
+        pastDue: (date: string) =>
+          `尚未收到本期續扣款項，通知保留至 ${date}。請確認信用卡是否有效。`,
+        lapsed: "未收到續扣款項，通知已暫停。重新訂閱即可恢復，舊的扣款約定會自動終止。",
         validUntil: (date: string) => `通知持續至 ${date}`,
         ended: "訂閱已結束，重新訂閱即可恢復通知",
         inactive: "尚未訂閱，付款後開始通知",
@@ -177,6 +197,7 @@ export default function AppShell() {
         cancelTitle: (name: string) => `要取消「${name}」的訂閱嗎？`,
         cancelBody: (date: string | null) =>
           `取消後不會再扣款，降價通知會持續到${date ? ` ${date}` : "已付款的期間結束"}。之後若要恢復，需要重新付款訂閱。`,
+        cancelBodyNow: "取消後不會再扣款，降價通知會立即停止。之後若要恢復，需要重新付款訂閱。",
         keep: "保留訂閱",
         confirmCancel: "確認取消",
         horizon: "持續追蹤更好的票價",
@@ -192,6 +213,8 @@ export default function AppShell() {
         retry: "Reload",
         activeBadge: "Tracking",
         pendingBadge: "Payment pending",
+        pastDueBadge: "Renewal due",
+        lapsedBadge: "Paused",
         cancelledBadge: "Cancelled",
         expiredBadge: "Ended",
         target: "Target fare",
@@ -199,6 +222,10 @@ export default function AppShell() {
         unavailable: "Status unavailable",
         tracking: (target: number) => `Current target: NT$${target.toLocaleString()}`,
         pending: "Alerts start after payment is confirmed",
+        pastDue: (date: string) =>
+          `We haven’t received this renewal yet. Alerts continue until ${date}; please check your card.`,
+        lapsed:
+          "The renewal was not paid, so alerts are paused. Resubscribe to resume; the old payment agreement will be stopped.",
         validUntil: (date: string) => `Alerts continue until ${date}`,
         ended: "This subscription has ended. Resubscribe to resume alerts.",
         inactive: "Not subscribed. Alerts start after payment.",
@@ -213,6 +240,8 @@ export default function AppShell() {
         cancelTitle: (name: string) => `Cancel your ${name} subscription?`,
         cancelBody: (date: string | null) =>
           `You won’t be charged again, and alerts continue until ${date ?? "the paid period ends"}. To resume after that, you’ll need to subscribe and pay again.`,
+        cancelBodyNow:
+          "You won’t be charged again, and alerts stop immediately. To resume, you’ll need to subscribe and pay again.",
         keep: "Keep subscription",
         confirmCancel: "Yes, cancel",
         horizon: "Watching for a better fare",
@@ -329,7 +358,10 @@ export default function AppShell() {
     try {
       const subscription = await cancelSubscription(route);
       setSubscriptions((previous) => ({ ...previous, [route]: subscription }));
-      setNotice({ key: "cancelled", route });
+      setNotice({
+        key: isPast(subscription.current_period_end) ? "cancelledNow" : "cancelled",
+        route,
+      });
     } catch (error) {
       setNotice({ key: errorKey(error), route, isError: true });
     }
@@ -410,6 +442,8 @@ export default function AppShell() {
               const locked = busy !== null || loadState !== "ready";
               const statusLabel = {
                 active: copy.activeBadge,
+                past_due: copy.pastDueBadge,
+                lapsed: copy.lapsedBadge,
                 pending_payment: copy.pendingBadge,
                 cancelled: copy.cancelledBadge,
                 expired: copy.expiredBadge,
@@ -418,16 +452,20 @@ export default function AppShell() {
                 ? copy.inactive
                 : {
                     active: copy.tracking(subscription.target_price),
+                    past_due: copy.pastDue(formatDate(subscription.grace_period_end) ?? ""),
+                    lapsed: copy.lapsed,
                     pending_payment: copy.pending,
                     cancelled: copy.validUntil(formatDate(subscription.current_period_end) ?? ""),
                     expired: copy.ended,
                   }[state];
-              // Only an active agreement can be updated in place; every other
+              // Only a running agreement can be updated in place; every other
               // state leads to the payment page and must say so.
               const submitLabel = !subscription
                 ? copy.start
                 : {
                     active: copy.update,
+                    past_due: copy.update,
+                    lapsed: copy.resubscribe,
                     pending_payment: copy.completePayment,
                     cancelled: copy.resubscribe,
                     expired: copy.resubscribe,
@@ -497,7 +535,7 @@ export default function AppShell() {
                           : statusText}
                     </p>
                     <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-                      {subscription && state === "active" ? (
+                      {cancellable.has(state) ? (
                         <Button
                           className="quiet-button"
                           disabled={locked}
@@ -552,7 +590,11 @@ export default function AppShell() {
                 {copy.cancelTitle(isChinese ? cancelItem.city : cancelItem.english)}
               </AlertDialogTitle>
               <AlertDialogDescription>
-                {copy.cancelBody(formatDate(subscriptions[cancelItem.route]?.current_period_end))}
+                {isPast(subscriptions[cancelItem.route]?.current_period_end)
+                  ? copy.cancelBodyNow
+                  : copy.cancelBody(
+                      formatDate(subscriptions[cancelItem.route]?.current_period_end),
+                    )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

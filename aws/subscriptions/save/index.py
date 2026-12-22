@@ -1,7 +1,6 @@
 """Create or update a paid recurring route subscription through ECPay."""
 
 import html
-import json
 import os
 import re
 import secrets
@@ -12,14 +11,18 @@ import boto3
 from botocore.exceptions import ClientError
 
 from ecpay.shared import (
+    CHECKOUT_URL,
     assert_signable,
     check_mac_value,
     is_condition_failure,
+    is_lapsed,
     json_body,
     json_response,
     load_secret,
+    parse_time,
     public_subscription,
     secret_merchant_id,
+    stop_agreement,
 )
 from session.shared import AuthError, verified_email
 
@@ -28,9 +31,6 @@ TABLE_NAME = os.environ.get("TABLE_NAME", "subscriptions")
 ECPAY_SECRET_ID = os.environ.get("ECPAY_SECRET_ID", "flight/ecpay")
 API_BASE_URL = os.environ.get("PUBLIC_API_BASE_URL", "").rstrip("/")
 SITE_URL = os.environ.get("PUBLIC_SITE_URL", "").rstrip("/")
-ECPAY_CHECKOUT_URL = os.environ.get(
-    "ECPAY_CHECKOUT_URL", "https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5"
-)
 PLANS = {
     "TPE-TYO": {"plan_name": "tokyo", "origin": "TPE", "destination": "TYO"},
     "TPE-SEL": {"plan_name": "seoul", "origin": "TPE", "destination": "SEL"},
@@ -58,13 +58,31 @@ def current_status(item):
 def is_cancelled_in_grace(item):
     if current_status(item) != "cancelled":
         return False
+    end = parse_time(item.get("current_period_end"))
+    return end is not None and end >= datetime.now(timezone.utc)
+
+
+def close_lapsed(item, now):
+    """Record that a lapsed agreement was stopped; False if it changed meanwhile."""
+    trade_no = item.get("merchant_trade_no")
+    values = {":expired": "expired", ":active": "active", ":end": item["current_period_end"], ":now": now}
+    update = "SET subscription_status=:expired, updated_at=:now"
+    if trade_no:
+        update += " ADD closed_trade_nos :closed"
+        values[":closed"] = {trade_no}
     try:
-        end = datetime.fromisoformat(str(item.get("current_period_end", "")).replace("Z", "+00:00"))
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
-        return end >= datetime.now(timezone.utc)
-    except ValueError:
-        return False
+        _table.update_item(
+            Key={"email": item["email"], "route": item["route"]},
+            UpdateExpression=update,
+            # A successful late renewal moves current_period_end.
+            ConditionExpression="subscription_status = :active AND current_period_end = :end",
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as error:
+        if is_condition_failure(error):
+            return False
+        raise
+    return True
 
 
 def parse_target_price(value):
@@ -143,7 +161,7 @@ def checkout_form(email, route, amount, secret, now):
     document = (
         "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">"
         "<title>前往付款頁 / Redirecting to payment</title></head><body>"
-        f'<form method="post" action="{html.escape(ECPAY_CHECKOUT_URL, quote=True)}">{hidden}</form>'
+        f'<form method="post" action="{html.escape(CHECKOUT_URL, quote=True)}">{hidden}</form>'
         "<p>正在前往綠界付款頁… / Redirecting to secure payment…</p><script>document.forms[0].submit();</script>"
         "</body></html>"
     )
@@ -183,8 +201,10 @@ def handler(event, _context):
 
     # A cancelled agreement must always start a fresh ECPay checkout, even
     # while its already-paid period remains usable.  Only an active agreement
-    # can update its target price without collecting a new payment.
-    if current_status(existing) == "active":
+    # can update its target price without collecting a new payment, and only
+    # until the grace period for an unpaid renewal is over.
+    lapsed = is_lapsed(existing, now)
+    if current_status(existing) == "active" and not lapsed:
         if not update_target(email, route, target_price, now_iso):
             return conflict()
         return json_response(
@@ -196,6 +216,14 @@ def handler(event, _context):
     if not amount:
         print(f"{ECPAY_SECRET_ID} has no positive integer 'amount'; refusing to start a checkout")
         return json_response(500, {"error": "subscription price is not configured", "code": "price_not_configured"})
+    if lapsed:
+        # ECPay may still retry the old card. Never open a second agreement
+        # while the first one can charge.
+        trade_no = existing.get("merchant_trade_no")
+        if trade_no and not stop_agreement(trade_no, secret):
+            return json_response(502, {"error": "ECPay could not stop the previous agreement", "code": "cancel_failed"})
+        if not close_lapsed(existing, now_iso):
+            return conflict()
     merchant_trade_no, document = checkout_form(email, route, amount, secret, now)
     # Opening a checkout is not a payment. Someone re-subscribing during a paid
     # grace period keeps it even if they abandon the payment page.

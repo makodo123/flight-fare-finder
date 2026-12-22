@@ -8,6 +8,8 @@ export type Subscription = {
   currency: "TWD";
   subscription_status?: "active" | "pending_payment" | "cancelled" | "expired";
   current_period_end?: string;
+  /** Active only: when alerts stop if the renewal stays unpaid. */
+  grace_period_end?: string;
 };
 
 /** Mirrors MAX_TARGET_PRICE in aws/subscriptions/save/index.py. */

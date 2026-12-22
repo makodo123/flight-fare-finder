@@ -8,13 +8,16 @@ import boto3
 from botocore.exceptions import ClientError
 
 from ecpay.shared import (
+    add_months,
     callback_response,
     find_subscription,
     form_params,
     is_condition_failure,
     load_secret,
+    parse_time,
     period_end,
     secret_merchant_id,
+    stop_agreement,
     valid_check_mac,
 )
 
@@ -48,32 +51,48 @@ def handler(event, _context):
     now = datetime.now(timezone.utc)
     trade_no = str(params.get("MerchantTradeNo") or item.get("merchant_trade_no", ""))
     is_active = item.get("subscription_status") == "active"
-    if is_active and item.get("merchant_trade_no") == trade_no:
-        # ECPay retries callbacks. Keep the original period, but queue the
-        # welcome event again in case the first attempt failed after the write;
-        # the consumer de-duplicates by notification_id.
+    current_trade_no = item.get("merchant_trade_no")
+    if trade_no in (item.get("closed_trade_nos") or set()):
+        print("ECPay return ignored: this agreement was already stopped")
+        return callback_response()
+    if trade_no in (item.get("paid_trade_nos") or set()) or (is_active and current_trade_no == trade_no):
+        # ECPay retries callbacks. Keep the period, but queue the welcome event
+        # again in case the first attempt failed after the write; the consumer
+        # de-duplicates by notification_id.
         end = item.get("current_period_end") or period_end(now)
     else:
-        if is_active:
-            print(f"WARNING: {route} already active on {item.get('merchant_trade_no')}; second agreement {trade_no} paid. Review for a refund")
         end = period_end(now)
+        closing = set()
+        if is_active and current_trade_no:
+            # Two checkouts were paid, for example in two tabs. Keep one
+            # agreement and add the extra month instead of losing it.
+            end = add_months(max(now, parse_time(item.get("current_period_end")) or now)).isoformat()
+            if stop_agreement(current_trade_no, secret):
+                closing = {current_trade_no}
+            else:
+                print(f"MANUAL ACTION: duplicate agreement {current_trade_no} for {route} could not be stopped")
         try:
             _table.update_item(
                 Key={"email": email, "route": route},
-                UpdateExpression="SET subscription_status=:active, current_period_end=:end, merchant_trade_no=:trade_no, updated_at=:now",
+                UpdateExpression=(
+                    "SET subscription_status=:active, current_period_end=:end, merchant_trade_no=:trade_no, updated_at=:now "
+                    "ADD paid_trade_nos :paid" + (", closed_trade_nos :closing" if closing else "")
+                ),
                 # A late retry must not revive an agreement the user cancelled.
-                ConditionExpression="attribute_not_exists(cancelled_trade_no) OR cancelled_trade_no <> :trade_no",
+                ConditionExpression="attribute_not_exists(closed_trade_nos) OR NOT contains(closed_trade_nos, :trade_no)",
                 ExpressionAttributeValues={
                     ":active": "active",
                     ":end": end,
                     ":trade_no": trade_no,
                     ":now": now.isoformat(),
+                    ":paid": {trade_no},
+                    **({":closing": closing} if closing else {}),
                 },
             )
         except ClientError as error:
             if not is_condition_failure(error):
                 raise
-            print("ECPay return ignored: this agreement was already cancelled")
+            print("ECPay return ignored: this agreement was already stopped")
             return callback_response()
     if STATUS_QUEUE_URL:
         _sqs.send_message(

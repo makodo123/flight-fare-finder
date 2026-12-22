@@ -51,5 +51,6 @@ export default function ProtectedRoute() {
     return <Navigate to="/sign-in" replace state={{ from: location.pathname }} />;
   }
 
-  return <Outlet context={{ user }} />;
+  // A new account must never start with the previous one's data on screen.
+  return <Outlet key={user.id} context={{ user }} />;
 }

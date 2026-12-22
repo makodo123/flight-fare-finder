@@ -19,13 +19,13 @@ ECPay callbacks are configured on the API Gateway HTTP API. The checkout Lambda 
 
 ## Packaging
 
-Each function is deployed with its own `index.py` plus the shared packages it imports:
+`python aws/package.py` writes one zip per function to `aws/dist` (handler `index.handler`). Each contains its own `index.py` plus the shared packages it imports:
 
-| Function | Needs |
-| --- | --- |
+| Function                                                          | Needs                |
+| ----------------------------------------------------------------- | -------------------- |
 | `subscriptions/list`, `subscriptions/save`, `cancel_subscription` | `ecpay/`, `session/` |
-| `ecpay_return`, `ecpay_period`, `ecpay_result` | `ecpay/` |
-| `parser`, `parser_wrapper`, `notification`, `status_notification` | nothing |
+| `ecpay_return`, `ecpay_period`, `ecpay_result`                    | `ecpay/`             |
+| `parser`, `parser_wrapper`, `notification`, `status_notification` | nothing              |
 
 ## Authentication
 
@@ -36,7 +36,17 @@ Each function is deployed with its own `index.py` plus the shared packages it im
 
 Keep email confirmation enabled in Supabase. Without it, anyone can register an address they do not own.
 
-The `flight/ecpay` secret must contain `amount`, the monthly fee in whole TWD. Checkout is refused when it is missing. `ECPAY_CHECKOUT_URL` and `ECPAY_ACTION_URL` default to ECPay's **test** environment; set both for production.
+The `flight/ecpay` secret must contain `amount`, the monthly fee in whole TWD. Checkout is refused when it is missing. `ECPAY_CHECKOUT_URL` defaults to ECPay's **test** environment. For production, set it to `https://payment.ecpay.com.tw/Cashier/AioCheckOut/V5` on `subscriptions/save`, `cancel_subscription`, `ecpay_return` and `ecpay_period`; the cancel and query addresses follow it. If `ECPAY_ACTION_URL` is already set on a function, it must point to the same environment.
+
+Those four functions call ECPay, which took 4.5 seconds to stop an agreement in testing. Set their timeout to 29 seconds; the Lambda default of 3 seconds is too short.
+
+## Unpaid renewals
+
+An active subscription keeps receiving alerts for `RENEWAL_GRACE_DAYS` (default 7) after its period ends. Set the variable to the same value on `parser` and on every function that includes `ecpay/`, or leave it unset. The user is emailed when ECPay reports a failed charge.
+
+After that, alerts pause but the record stays `active`, because ECPay may still collect the payment, which resumes alerts by itself. ECPay ends the agreement after six failed charges. Subscribing again stops the old agreement first, so two agreements never charge for one route. If ECPay does not confirm that, no new checkout is opened.
+
+When two checkouts are paid for one route, the extra month is credited and the duplicate agreement is stopped. Search the logs for `MANUAL ACTION` to find duplicates that ECPay refused to stop.
 
 ## Deployment order
 

@@ -18,6 +18,8 @@ SUBSCRIPTIONS_TABLE = os.environ.get("SUBSCRIPTIONS_TABLE", "subscriptions")
 SECRET_ID = os.environ.get("TRAVELPAYOUTS_SECRET_ID", "flight/travelpayouts")
 USER_AGENT = "Mozilla/5.0 (compatible; flight-notifier/1.0)"
 TAIPEI_TZ = timezone(timedelta(hours=8))
+# Alerts continue this long after an unpaid renewal. Keep equal to ecpay/shared.py.
+RENEWAL_GRACE_DAYS = int(os.environ.get("RENEWAL_GRACE_DAYS", "7"))
 
 _dynamodb = boto3.resource("dynamodb")
 _subscriptions = _dynamodb.Table(SUBSCRIPTIONS_TABLE)
@@ -79,18 +81,24 @@ def subscription_items(route: str):
         scan_kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
+def period_end(subscriber: dict):
+    try:
+        end = datetime.fromisoformat(str(subscriber.get("current_period_end") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+
+
 def is_eligible(subscriber: dict) -> bool:
     status = subscriber.get("subscription_status")
+    end = period_end(subscriber)
+    now = datetime.now(timezone.utc)
     if status == "active":
-        return True
+        # Records without a period predate paid subscriptions. A lapsed one
+        # stays "active" because ECPay may still collect and renew it.
+        return end is None or now <= end + timedelta(days=RENEWAL_GRACE_DAYS)
     if status == "cancelled":
-        try:
-            end = datetime.fromisoformat(str(subscriber.get("current_period_end", "")).replace("Z", "+00:00"))
-            if end.tzinfo is None:
-                end = end.replace(tzinfo=timezone.utc)
-        except ValueError:
-            end = datetime.min.replace(tzinfo=timezone.utc)
-        if end >= datetime.now(timezone.utc):
+        if end and end >= now:
             return True
         try:
             _subscriptions.update_item(

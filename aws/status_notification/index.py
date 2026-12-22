@@ -1,4 +1,4 @@
-"""Send one Resend message for each welcome or cancellation event."""
+"""Send one Resend message for each welcome, failed renewal or cancellation event."""
 
 import html
 import json
@@ -22,15 +22,23 @@ def route_label(route):
     return {"TPE-TYO": "台北 → 東京", "TPE-SEL": "台北 → 首爾", "TPE-LON": "台北 → 倫敦"}.get(route, route)
 
 
-def display_date(value):
-    """Turn a stored UTC timestamp into the calendar date in Taipei."""
+def parse_time(value):
     try:
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
-        return str(value)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(TAIPEI_TZ).strftime("%Y/%m/%d")
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def display_date(value):
+    """Turn a stored UTC timestamp into the calendar date in Taipei."""
+    moment = parse_time(value)
+    return moment.astimezone(TAIPEI_TZ).strftime("%Y/%m/%d") if moment else str(value)
+
+
+def is_past(value):
+    moment = parse_time(value)
+    return moment is not None and moment < datetime.now(timezone.utc)
 
 
 def already_sent(pk):
@@ -66,7 +74,7 @@ def handler(event, _context):
     for record in event.get("Records", []):
         message = json.loads(record["body"])
         event_type = message.get("event_type")
-        if event_type not in {"welcome", "cancel"}:
+        if event_type not in {"welcome", "cancel", "renewal_failed"}:
             continue
         email = str(message["email"]).strip().lower()
         route = str(message["route"]).upper()
@@ -101,6 +109,20 @@ def handler(event, _context):
                 "We'll email you the moment the fare hits your target.\n\n"
                 f"你可以隨時在「我的航線」頁面取消訂閱。\n訂閱有效至：{end}"
             )
+        elif event_type == "renewal_failed":
+            subject = f"{route_label(route)} 續扣未成功，請確認信用卡"
+            lines = [
+                f"{route_label(route)} 這一期的訂閱費沒有扣款成功。",
+                f"降價通知會先保留到 {display_date(message.get('current_period_end', ''))}。在這之前扣款成功就會自動續訂，你不需要做任何事。",
+                "請確認信用卡的有效期限與額度。若要換卡，請在「我的航線」頁面取消訂閱，再重新訂閱。",
+                "Your renewal payment did not go through. Alerts continue until the date above; please check your card.",
+            ]
+            html_body = "<h1>續扣未成功</h1>" + "".join(f"<p>{html.escape(line)}</p>" for line in lines)
+            text_body = "\n\n".join(lines)
+        elif is_past(message.get("current_period_end", "")):
+            subject = f"{route_label(route)} 訂閱已取消"
+            html_body = f"<h1>訂閱已取消</h1><p>{label} 的降價通知已停止，之後不會再扣款。</p>"
+            text_body = f"{route_label(route)} 訂閱已取消。降價通知已停止，之後不會再扣款。"
         else:
             subject = f"{route_label(route)} 訂閱已取消"
             html_body = f"<h1>訂閱已取消</h1><p>{label} 的降價通知會持續到 {end}，之後不會再扣款。</p>"

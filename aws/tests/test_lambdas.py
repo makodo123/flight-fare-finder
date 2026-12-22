@@ -36,8 +36,15 @@ from moto import mock_aws  # noqa: E402
 
 SECRET = {"merchant_id": "3002607", "hash_key": "testkeytestkey12", "hash_iv": "testiv0testiv012"}
 ROUTE = "TPE-TYO"
-FUTURE = (datetime.now(timezone.utc) + timedelta(days=20)).isoformat()
-PAST = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+START = datetime.now(timezone.utc)
+
+
+def days(count, **more):
+    return (START + timedelta(days=count, **more)).isoformat()
+
+
+FUTURE = days(20)
+PAST = days(-1)
 
 
 def load(path):
@@ -79,6 +86,7 @@ class LambdaTest(unittest.TestCase):
         self.users = {"tok-me": "me@x.tw"}
         self.auth_error = None
         self.ecpay_reply = b"RtnCode=1"
+        self.agreement_status = "1"
         self.outbound = []
         patcher = mock.patch("urllib.request.urlopen", self.urlopen)
         patcher.start()
@@ -93,7 +101,10 @@ class LambdaTest(unittest.TestCase):
             if token not in self.users:
                 raise urllib.error.HTTPError(request.full_url, 403, "bad jwt", {}, io.BytesIO())
             return FakeResponse(json.dumps({"email": self.users[token]}).encode())
-        if "ecpay.com.tw" in request.full_url:
+        if request.full_url == "https://payment-stage.ecpay.com.tw/Cashier/QueryCreditCardPeriodInfo":
+            trade_no = urllib.parse.parse_qs(request.data.decode())["MerchantTradeNo"][0]
+            return FakeResponse(json.dumps({"MerchantTradeNo": trade_no, "ExecStatus": self.agreement_status}).encode())
+        if request.full_url == "https://payment-stage.ecpay.com.tw/Cashier/CreditCardPeriodAction":
             return FakeResponse(self.ecpay_reply)
         raise AssertionError(f"unexpected request {request.full_url}")
 
@@ -159,9 +170,11 @@ class LambdaTest(unittest.TestCase):
         self.put()
         _, body = self.call("subscriptions/list")
         self.assertEqual(json.loads(body)["items"], [{"email": "me@x.tw", "route": ROUTE, "target_price": 9000,
-                         "currency": "TWD", "subscription_status": "active", "current_period_end": FUTURE}])
+                         "currency": "TWD", "subscription_status": "active", "current_period_end": FUTURE,
+                         "grace_period_end": days(27)}])
 
     def test_invalid_input_is_a_400(self):
+        self.assertEqual(self.call("subscriptions/save", raw="%%%", isBase64Encoded=True)[0], 400)
         for raw in ("[]", "null", '"x"', "{", "{}"):
             with self.subTest(raw=raw):
                 self.assertEqual(self.call("subscriptions/save", raw=raw)[0], 400)
@@ -198,7 +211,7 @@ class LambdaTest(unittest.TestCase):
         self.assertEqual(self.item()["merchant_trade_no"], "T1")
 
     def test_abandoned_resubscription_keeps_the_paid_grace_period(self):
-        self.put(subscription_status="cancelled", cancelled_trade_no="T1")
+        self.put(subscription_status="cancelled", closed_trade_nos={"T1"})
         self.assertIn("<form", self.save()[1])
         item = self.item()
         self.assertEqual((item["subscription_status"], item["current_period_end"]), ("cancelled", FUTURE))
@@ -224,6 +237,196 @@ class LambdaTest(unittest.TestCase):
                 self.assertEqual(reply["statusCode"], 409)
                 self.assertEqual((self.item()["subscription_status"], self.item()["merchant_trade_no"]), (after, "T1"))
 
+    # renewal grace -----------------------------------------------------------
+    def stopped(self):
+        return [urllib.parse.parse_qs(r.data.decode())["MerchantTradeNo"][0] for r in self.outbound
+                if r.full_url.endswith("CreditCardPeriodAction")]
+
+    def test_unpaid_renewal_keeps_alerts_for_exactly_seven_days(self):
+        for end, expected in ((days(-7, minutes=5), 1), (days(-7, minutes=-5), 0), (days(-60), 0), (days(1), 1), ("", 1)):
+            with self.subTest(end=end):
+                self.put(current_period_end=end)
+                self.assertEqual(self.run_parser(), expected)
+                # ECPay may still collect, so the record itself is not closed.
+                self.assertEqual(self.item()["subscription_status"], "active")
+
+    def test_parser_and_shared_grace_settings_agree(self):
+        from ecpay import shared
+        self.assertEqual((load("parser").RENEWAL_GRACE_DAYS, shared.RENEWAL_GRACE_DAYS), (7, 7))
+
+    def test_target_can_change_during_grace_without_paying(self):
+        self.put(current_period_end=days(-6))
+        self.assertEqual(json.loads(self.save(8000)[1])["target_price"], 8000)
+        self.assertEqual(self.stopped(), [])
+
+    def test_resubscribing_after_grace_stops_the_old_agreement_first(self):
+        self.put(current_period_end=days(-8))
+        status, body = self.save()
+        self.assertEqual(status, 200)
+        self.assertIn("<form", body)
+        item = self.item()
+        self.assertEqual(self.stopped(), ["T1"])
+        self.assertEqual((item["subscription_status"], item["closed_trade_nos"]), ("pending_payment", {"T1"}))
+        # A late success for the old agreement cannot activate the unpaid one.
+        self.callback("ecpay_period", ExecTimes="999", TotalSuccessTimes="3")
+        self.assertEqual(self.item()["subscription_status"], "pending_payment")
+
+    def test_no_second_agreement_while_the_first_may_still_charge(self):
+        self.put(current_period_end=days(-8))
+        self.ecpay_reply = b"RtnCode=0"
+        for agreement_status in ("1", "3", "None"):
+            self.agreement_status = agreement_status
+            self.assertEqual(self.save()[0], 502)
+        self.assertEqual((self.item()["subscription_status"], self.item()["merchant_trade_no"]), ("active", "T1"))
+        # ECPay ends an agreement by itself after six failed charges.
+        self.agreement_status = "0"
+        self.assertIn("<form", self.save()[1])
+
+    def test_missing_price_does_not_stop_the_old_agreement(self):
+        self.put(current_period_end=days(-8))
+        self.secrets.put_secret_value(SecretId="flight/ecpay", SecretString=json.dumps(SECRET))
+        self.assertEqual(self.save()[0], 500)
+        self.assertEqual(self.stopped(), [])
+
+    def test_late_renewal_restores_a_lapsed_subscription(self):
+        self.put(current_period_end=days(-8))
+        self.callback("ecpay_period", ExecTimes="999", TotalSuccessTimes="2")
+        self.assertGreater(self.item()["current_period_end"], FUTURE)
+        self.assertEqual(self.run_parser(), 1)
+
+    def test_failed_renewal_is_reported_once_per_period(self):
+        self.put(current_period_end=PAST)
+        for _ in range(2):
+            self.callback("ecpay_period", RtnCode="10100252", ExecTimes="999", TotalSuccessTimes="1")
+        self.assertEqual(self.item()["current_period_end"], PAST)
+        queued = self.messages()
+        self.assertEqual({m["event_type"] for m in queued}, {"renewal_failed"})
+        self.assertEqual({m["current_period_end"] for m in queued}, {days(6)})
+        module, sent = load("status_notification"), []
+        with mock.patch.object(module, "send_email", lambda *args: sent.append(args) or True):
+            for message in queued:
+                module.handler({"Records": [{"body": json.dumps(message)}]}, None)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("續扣未成功", sent[0][2])
+        self.assertNotIn("+00:00", sent[0][3])
+
+    def test_failed_renewal_of_another_agreement_sends_nothing(self):
+        self.put(subscription_status="cancelled")
+        self.callback("ecpay_period", RtnCode="10100252")
+        self.put()
+        self.callback("ecpay_period", RtnCode="10100252", MerchantTradeNo="T9")
+        self.assertEqual(self.messages(), [])
+
+    def test_cancelling_during_grace_ends_service_now(self):
+        self.put(current_period_end=PAST)
+        self.assertEqual(self.call("cancel_subscription", {"route": ROUTE})[0], 200)
+        self.assertEqual(self.run_parser(), 0)
+        module, sent = load("status_notification"), []
+        with mock.patch.object(module, "send_email", lambda *args: sent.append(args) or True):
+            module.handler({"Records": [{"body": json.dumps(self.messages()[0])}]}, None)
+        self.assertIn("已停止", sent[0][3])
+        self.assertNotIn("會持續到", sent[0][3])
+
+    # duplicate agreements ----------------------------------------------------
+    def test_paying_twice_keeps_one_agreement_and_credits_both_months(self):
+        self.put(paid_trade_nos={"T1"})
+        self.callback("ecpay_return", MerchantTradeNo="T2")
+        item = self.item()
+        self.assertEqual((item["merchant_trade_no"], item["closed_trade_nos"], self.stopped()), ("T2", {"T1"}, ["T1"]))
+        self.assertGreater(item["current_period_end"], days(45))
+        for trade_no in ("T1", "T2"):  # retries of either payment change nothing
+            self.callback("ecpay_return", MerchantTradeNo=trade_no)
+        self.assertEqual(self.item(), item)
+
+    def test_duplicate_that_cannot_be_stopped_does_not_flip_back(self):
+        self.put(paid_trade_nos={"T1"})
+        self.ecpay_reply = b"RtnCode=0"
+        self.callback("ecpay_return", MerchantTradeNo="T2")
+        item = self.item()
+        self.callback("ecpay_return", MerchantTradeNo="T1")
+        self.assertEqual(self.item(), item)
+        # Its next charge is credited and stopping it is tried again.
+        self.ecpay_reply = b"RtnCode=1"
+        self.callback("ecpay_period", MerchantTradeNo="T1", ExecTimes="999", TotalSuccessTimes="2")
+        renewed = self.item()
+        self.assertEqual((renewed["merchant_trade_no"], renewed["closed_trade_nos"]), ("T2", {"T1"}))
+        self.assertGreater(renewed["current_period_end"], item["current_period_end"])
+
+    def test_repeated_renewal_callback_is_credited_once(self):
+        self.put(current_period_end=PAST)
+        for _ in range(2):
+            self.callback("ecpay_period", ExecTimes="999", TotalSuccessTimes="2")
+            end = self.item()["current_period_end"]
+            self.assertLess(end, days(32))
+        self.assertEqual({m["current_period_end"] for m in self.messages()}, {end})
+
+    def test_renewal_keeps_a_month_credited_earlier(self):
+        # Paid twice, so 30 days were left when the next charge arrived.
+        self.put(current_period_end=days(30), paid_trade_nos={"T1"})
+        self.callback("ecpay_period", ExecTimes="999", TotalSuccessTimes="2")
+        self.assertGreater(self.item()["current_period_end"], days(57))
+        self.assertLess(self.item()["current_period_end"], days(62))
+
+    def test_period_callback_for_the_first_charge_adds_nothing(self):
+        # ReturnURL already credited it; a missing counter must not add up either.
+        for times in ("1", "", "0"):
+            end = days(31)
+            self.put(current_period_end=end, paid_trade_nos={"T1"})
+            for _ in range(2):
+                self.callback("ecpay_period", ExecTimes="999", TotalSuccessTimes=times)
+            self.assertLess(self.item()["current_period_end"], days(32))
+            self.assertGreaterEqual(self.item()["current_period_end"], end)
+
+    def test_every_stopped_agreement_stays_stopped(self):
+        self.put(closed_trade_nos={"T0"})
+        self.call("cancel_subscription", {"route": ROUTE})
+        for trade_no in ("T0", "T1"):
+            self.callback("ecpay_return", MerchantTradeNo=trade_no)
+            self.callback("ecpay_period", MerchantTradeNo=trade_no, ExecTimes="999", TotalSuccessTimes="2")
+        self.assertEqual(self.item()["subscription_status"], "cancelled")
+
+    def test_cancel_after_an_unrecorded_success_can_be_completed(self):
+        self.put()
+        self.ecpay_reply, self.agreement_status = b"RtnCode=90100149", "0"
+        self.assertEqual(self.call("cancel_subscription", {"route": ROUTE})[0], 200)
+
+    def test_agreement_status_of_another_order_is_not_trusted(self):
+        from ecpay import shared
+        with mock.patch.object(shared, "_ecpay_post", side_effect=[{"RtnCode": "0"}, {"MerchantTradeNo": "T2", "ExecStatus": "0"}]):
+            self.assertFalse(shared.stop_agreement("T1", SECRET))
+
+    def test_genuine_ecpay_sandbox_signature(self):
+        # Recorded from a payment on ECPay's public sandbox (merchant 3002607,
+        # with the keys published in its developer documentation).
+        from ecpay.shared import form_params, valid_check_mac
+        sandbox = {"merchant_id": "3002607", "hash_key": "pwFHCqoQZGmho4w6", "hash_iv": "EkRm7iFT261dpevs"}
+        body = ("CustomField1=traveler%40example.com&CustomField2=TPE-TYO&CustomField3=&CustomField4=&MerchantID=3002607"
+                "&MerchantTradeNo=FP261222151027506fe4&PaymentDate=2026%2F12%2F22+23%3A10%3A49&PaymentType=Credit_CreditCard"
+                "&PaymentTypeChargeFee=8&RtnCode=1&RtnMsg=Succeeded&SimulatePaid=0&StoreID=&TradeAmt=300"
+                "&TradeDate=2026%2F12%2F22+23%3A10%3A28&TradeNo=2612222310287293"
+                "&CheckMacValue=798CA15755BD3211759D0ABEE4E4695FC2C0555CAD3A410C89230762B939CD12")
+        self.assertTrue(valid_check_mac(form_params({"body": body}), sandbox))
+        self.assertFalse(valid_check_mac(form_params({"body": body.replace("TradeAmt=300", "TradeAmt=1")}), sandbox))
+
+    def test_cancel_detects_a_concurrent_payment(self):
+        self.put()
+        module = load("cancel_subscription")
+        stale = {"Item": self.item()}
+        self.put(merchant_trade_no="T2")
+        with mock.patch.object(module._table, "get_item", return_value=stale):
+            reply = module.handler({"headers": {"authorization": "Bearer tok-me"}, "body": json.dumps({"route": ROUTE})}, None)
+        self.assertEqual((reply["statusCode"], self.item()["subscription_status"]), (409, "active"))
+
+    def test_action_url_follows_the_checkout_environment(self):
+        import importlib
+        from ecpay import shared
+        self.addCleanup(importlib.reload, shared)
+        with mock.patch.dict(os.environ, ECPAY_CHECKOUT_URL="https://payment.ecpay.com.tw/Cashier/AioCheckOut/V5"):
+            importlib.reload(shared)
+            self.assertEqual((shared.ACTION_URL, shared.QUERY_URL), (
+                "https://payment.ecpay.com.tw/Cashier/CreditCardPeriodAction",
+                "https://payment.ecpay.com.tw/Cashier/QueryCreditCardPeriodInfo"))
+
     # payment callbacks -------------------------------------------------------
     def test_email_cannot_smuggle_fields_into_the_signature(self):
         self.users["tok-evil"] = f"x&customfield2={ROUTE}&merchantid=3002607&rtncode=1&z=@evil.tw"
@@ -242,12 +445,14 @@ class LambdaTest(unittest.TestCase):
             self.assertEqual(self.item()["subscription_status"], "pending_payment")
 
     def test_unpaid_or_simulated_callbacks_are_ignored(self):
-        self.put(subscription_status="pending_payment")
+        self.put(subscription_status="pending_payment", current_period_end="")
         for path in ("ecpay_return", "ecpay_period"):
             for params in ({"RtnCode": "0"}, {"SimulatePaid": "1"}, {"MerchantID": "1"}):
                 self.callback(path, **params)
                 self.assertEqual(self.item()["subscription_status"], "pending_payment")
-        load("ecpay_return").handler({}, None)
+        for body in ("", "CheckMacValue=%C3%A9&RtnCode=1", "CheckMacValue="):
+            for path in ("ecpay_return", "ecpay_period"):
+                self.assertEqual(load(path).handler({"body": body}, None)["body"], "1|OK")
         self.assertEqual(self.messages(), [])
 
     def test_repeated_callback_does_not_extend_the_period(self):

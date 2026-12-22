@@ -2,20 +2,19 @@
 
 import json
 import os
-import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 
 import boto3
+from botocore.exceptions import ClientError
 
 from ecpay.shared import (
-    check_mac_value,
+    is_condition_failure,
     json_body,
     json_response,
     load_secret,
     period_end,
     public_subscription,
+    stop_agreement,
 )
 from session.shared import AuthError, verified_email
 
@@ -23,9 +22,6 @@ from session.shared import AuthError, verified_email
 TABLE_NAME = os.environ.get("TABLE_NAME", "subscriptions")
 ECPAY_SECRET_ID = os.environ.get("ECPAY_SECRET_ID", "flight/ecpay")
 STATUS_QUEUE_URL = os.environ.get("STATUS_QUEUE_URL", "")
-ECPAY_ACTION_URL = os.environ.get(
-    "ECPAY_ACTION_URL", "https://payment-stage.ecpay.com.tw/Cashier/CreditCardPeriodAction"
-)
 _table = boto3.resource("dynamodb").Table(TABLE_NAME)
 _sqs = boto3.client("sqs")
 _secrets = boto3.client("secretsmanager")
@@ -52,57 +48,32 @@ def handler(event, _context):
         # paid period to preserve.
         return json_response(409, {"error": "subscription is not active", "code": "not_active"})
 
-    secret = load_secret(_secrets, ECPAY_SECRET_ID)
-    if item.get("merchant_trade_no"):
-        request_time = str(int(datetime.now(timezone.utc).timestamp()))
-        params = {
-            "MerchantID": str(secret.get("merchant_id") or secret.get("MerchantID")),
-            "MerchantTradeNo": item["merchant_trade_no"],
-            "Action": "Cancel",
-            # ECPay rejects periodic-action calls outside its short validation
-            # window. TimeStamp must also be included in CheckMacValue.
-            "TimeStamp": request_time,
-        }
-        params["CheckMacValue"] = check_mac_value(params, secret)
-        request = urllib.request.Request(
-            ECPAY_ACTION_URL,
-            data=urllib.parse.urlencode(params).encode("utf-8"),
-            headers={"content-type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=15) as result:
-                raw_response = result.read().decode("utf-8", "replace")
-            try:
-                response_params = json.loads(raw_response)
-            except json.JSONDecodeError:
-                response_params = {
-                    key: values[-1]
-                    for key, values in urllib.parse.parse_qs(raw_response, keep_blank_values=True).items()
-                }
-            if not isinstance(response_params, dict):
-                response_params = {}
-            rtn_code = str(response_params.get("RtnCode", ""))
-            if rtn_code != "1":
-                rtn_message = str(response_params.get("RtnMsg", ""))[:160]
-                print(f"ECPay cancellation declined: RtnCode={rtn_code}, RtnMsg={rtn_message}")
-                return json_response(502, {"error": "ECPay could not cancel this subscription", "code": "cancel_failed"})
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
-            print(f"ECPay cancellation failed: {type(error).__name__}")
-            return json_response(502, {"error": "ECPay could not cancel this subscription", "code": "cancel_failed"})
+    trade_no = item.get("merchant_trade_no")
+    if trade_no and not stop_agreement(trade_no, load_secret(_secrets, ECPAY_SECRET_ID)):
+        return json_response(502, {"error": "ECPay could not cancel this subscription", "code": "cancel_failed"})
 
     now = datetime.now(timezone.utc)
     end = item.get("current_period_end") or period_end(now)
-    _table.update_item(
-        Key={"email": email, "route": route},
-        UpdateExpression="SET subscription_status=:cancelled, current_period_end=:end, cancelled_at=:now, cancelled_trade_no=:trade_no, updated_at=:now",
-        ExpressionAttributeValues={
-            ":cancelled": "cancelled",
-            ":end": end,
-            ":trade_no": item.get("merchant_trade_no", ""),
-            ":now": now.isoformat(),
-        },
-    )
+    values = {":cancelled": "cancelled", ":end": end, ":now": now.isoformat()}
+    update = "SET subscription_status=:cancelled, current_period_end=:end, cancelled_at=:now, updated_at=:now"
+    condition = "attribute_not_exists(merchant_trade_no)"
+    if trade_no:
+        # Remembered so that late callbacks cannot revive it. The condition
+        # catches a different agreement being paid while ECPay was answering.
+        update += " ADD closed_trade_nos :closed"
+        condition = "merchant_trade_no = :trade_no"
+        values.update({":closed": {trade_no}, ":trade_no": trade_no})
+    try:
+        _table.update_item(
+            Key={"email": email, "route": route},
+            UpdateExpression=update,
+            ConditionExpression=condition,
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as error:
+        if not is_condition_failure(error):
+            raise
+        return json_response(409, {"error": "subscription changed; reload and try again", "code": "conflict"})
     if STATUS_QUEUE_URL:
         _sqs.send_message(
             QueueUrl=STATUS_QUEUE_URL,
