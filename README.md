@@ -71,4 +71,6 @@ npm run build
 
 The static output is written to `dist/`. `vercel.json` configures Vercel to serve `index.html` for client-side routes such as `/app`, `/sign-in`, and `/sign-up`.
 
-Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in the Vercel project environment before deploying.
+Set `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` and `VITE_FLIGHT_API_URL` in the Vercel project environment before deploying.
+
+The subscription, payment and notification backend is described in [aws/README.md](aws/README.md), including the order in which the website and the API must be released.

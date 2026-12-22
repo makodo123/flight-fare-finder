@@ -5,8 +5,18 @@ import os
 from datetime import datetime, timezone
 
 import boto3
+from botocore.exceptions import ClientError
 
-from ecpay.shared import callback_response, form_params, load_secret, period_end, secret_merchant_id, valid_check_mac
+from ecpay.shared import (
+    callback_response,
+    find_subscription,
+    form_params,
+    is_condition_failure,
+    load_secret,
+    period_end,
+    secret_merchant_id,
+    valid_check_mac,
+)
 
 
 TABLE_NAME = os.environ.get("TABLE_NAME", "subscriptions")
@@ -15,23 +25,6 @@ STATUS_QUEUE_URL = os.environ.get("STATUS_QUEUE_URL", "")
 _table = boto3.resource("dynamodb").Table(TABLE_NAME)
 _sqs = boto3.client("sqs")
 _secrets = boto3.client("secretsmanager")
-
-
-def find_subscription(params):
-    email = str(params.get("CustomField1", "")).strip().lower()
-    route = str(params.get("CustomField2", "")).strip().upper()
-    if email and route:
-        item = _table.get_item(Key={"email": email, "route": route}).get("Item")
-        if item:
-            return item
-    trade_no = params.get("MerchantTradeNo")
-    if not trade_no:
-        return None
-    scan = _table.scan()
-    for item in scan.get("Items", []):
-        if item.get("merchant_trade_no") == trade_no:
-            return item
-    return None
 
 
 def handler(event, _context):
@@ -46,26 +39,43 @@ def handler(event, _context):
         print("ECPay return ignored: validation or payment status did not pass")
         return callback_response()
 
-    item = find_subscription(params)
+    item = find_subscription(_table, params)
     if not item:
         print("ECPay return ignored: subscription was not found")
         return callback_response()
     email = item["email"]
     route = item["route"]
     now = datetime.now(timezone.utc)
-    already_active = item.get("subscription_status") == "active" and item.get("merchant_trade_no") == params.get("MerchantTradeNo")
-    end = period_end(now)
-    _table.update_item(
-        Key={"email": email, "route": route},
-        UpdateExpression="SET subscription_status=:active, current_period_end=:end, merchant_trade_no=:trade_no, updated_at=:now",
-        ExpressionAttributeValues={
-            ":active": "active",
-            ":end": end,
-            ":trade_no": params.get("MerchantTradeNo", item.get("merchant_trade_no")),
-            ":now": now.isoformat(),
-        },
-    )
-    if not already_active and STATUS_QUEUE_URL:
+    trade_no = str(params.get("MerchantTradeNo") or item.get("merchant_trade_no", ""))
+    is_active = item.get("subscription_status") == "active"
+    if is_active and item.get("merchant_trade_no") == trade_no:
+        # ECPay retries callbacks. Keep the original period, but queue the
+        # welcome event again in case the first attempt failed after the write;
+        # the consumer de-duplicates by notification_id.
+        end = item.get("current_period_end") or period_end(now)
+    else:
+        if is_active:
+            print(f"WARNING: {route} already active on {item.get('merchant_trade_no')}; second agreement {trade_no} paid. Review for a refund")
+        end = period_end(now)
+        try:
+            _table.update_item(
+                Key={"email": email, "route": route},
+                UpdateExpression="SET subscription_status=:active, current_period_end=:end, merchant_trade_no=:trade_no, updated_at=:now",
+                # A late retry must not revive an agreement the user cancelled.
+                ConditionExpression="attribute_not_exists(cancelled_trade_no) OR cancelled_trade_no <> :trade_no",
+                ExpressionAttributeValues={
+                    ":active": "active",
+                    ":end": end,
+                    ":trade_no": trade_no,
+                    ":now": now.isoformat(),
+                },
+            )
+        except ClientError as error:
+            if not is_condition_failure(error):
+                raise
+            print("ECPay return ignored: this agreement was already cancelled")
+            return callback_response()
+    if STATUS_QUEUE_URL:
         _sqs.send_message(
             QueueUrl=STATUS_QUEUE_URL,
             MessageBody=json.dumps(
@@ -74,7 +84,7 @@ def handler(event, _context):
                     # The ECPay trade number is unique for each fresh checkout.
                     # It lets the consumer distinguish a re-subscription from
                     # a retry of an earlier callback for the same route.
-                    "notification_id": str(params.get("MerchantTradeNo", item.get("merchant_trade_no", ""))),
+                    "notification_id": trade_no,
                     "email": email,
                     "route": route,
                     "target_price": int(item["target_price"]),

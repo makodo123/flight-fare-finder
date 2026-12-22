@@ -9,7 +9,15 @@ from datetime import datetime, timezone
 
 import boto3
 
-from ecpay.shared import check_mac_value, json_response, load_secret, period_end
+from ecpay.shared import (
+    check_mac_value,
+    json_body,
+    json_response,
+    load_secret,
+    period_end,
+    public_subscription,
+)
+from session.shared import AuthError, verified_email
 
 
 TABLE_NAME = os.environ.get("TABLE_NAME", "subscriptions")
@@ -25,18 +33,24 @@ _secrets = boto3.client("secretsmanager")
 
 def handler(event, _context):
     try:
-        payload = json.loads(event.get("body") or "{}")
-        email = str(payload.get("email", "")).strip().lower()
-        route = str(payload.get("route", "")).strip().upper()
-    except json.JSONDecodeError:
-        return json_response(400, {"error": "invalid cancellation payload"})
-    if not email or not route:
-        return json_response(400, {"error": "email and route are required"})
+        email = verified_email(event)
+    except AuthError as error:
+        return json_response(error.status, error.payload)
+    try:
+        route = str(json_body(event).get("route", "")).strip().upper()
+    except ValueError:
+        return json_response(400, {"error": "invalid cancellation payload", "code": "invalid_request"})
+    if not route:
+        return json_response(400, {"error": "route is required", "code": "invalid_request"})
     item = _table.get_item(Key={"email": email, "route": route}).get("Item")
     if not item:
-        return json_response(404, {"error": "subscription not found"})
+        return json_response(404, {"error": "subscription not found", "code": "not_found"})
     if item.get("subscription_status") == "cancelled":
-        return json_response(200, item)
+        return json_response(200, public_subscription(item))
+    if item.get("subscription_status") != "active":
+        # Nothing has been paid for, so there is no agreement to stop and no
+        # paid period to preserve.
+        return json_response(409, {"error": "subscription is not active", "code": "not_active"})
 
     secret = load_secret(_secrets, ECPAY_SECRET_ID)
     if item.get("merchant_trade_no"):
@@ -66,36 +80,52 @@ def handler(event, _context):
                     key: values[-1]
                     for key, values in urllib.parse.parse_qs(raw_response, keep_blank_values=True).items()
                 }
+            if not isinstance(response_params, dict):
+                response_params = {}
             rtn_code = str(response_params.get("RtnCode", ""))
             if rtn_code != "1":
                 rtn_message = str(response_params.get("RtnMsg", ""))[:160]
                 print(f"ECPay cancellation declined: RtnCode={rtn_code}, RtnMsg={rtn_message}")
-                return json_response(502, {"error": "ECPay could not cancel this subscription"})
+                return json_response(502, {"error": "ECPay could not cancel this subscription", "code": "cancel_failed"})
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
             print(f"ECPay cancellation failed: {type(error).__name__}")
-            return json_response(502, {"error": "ECPay could not cancel this subscription"})
+            return json_response(502, {"error": "ECPay could not cancel this subscription", "code": "cancel_failed"})
 
     now = datetime.now(timezone.utc)
     end = item.get("current_period_end") or period_end(now)
     _table.update_item(
         Key={"email": email, "route": route},
-        UpdateExpression="SET subscription_status=:cancelled, current_period_end=:end, cancelled_at=:now, updated_at=:now",
-        ExpressionAttributeValues={":cancelled": "cancelled", ":end": end, ":now": now.isoformat()},
+        UpdateExpression="SET subscription_status=:cancelled, current_period_end=:end, cancelled_at=:now, cancelled_trade_no=:trade_no, updated_at=:now",
+        ExpressionAttributeValues={
+            ":cancelled": "cancelled",
+            ":end": end,
+            ":trade_no": item.get("merchant_trade_no", ""),
+            ":now": now.isoformat(),
+        },
     )
     if STATUS_QUEUE_URL:
         _sqs.send_message(
             QueueUrl=STATUS_QUEUE_URL,
-            MessageBody=json.dumps({"event_type": "cancel", "email": email, "route": route, "current_period_end": end}),
+            MessageBody=json.dumps(
+                {
+                    "event_type": "cancel",
+                    # Distinguishes cancelling a later re-subscription from a
+                    # retry of this event, so each one is confirmed by email.
+                    "notification_id": item.get("merchant_trade_no", ""),
+                    "email": email,
+                    "route": route,
+                    "current_period_end": end,
+                }
+            ),
         )
     return json_response(
         200,
-        {
-            "email": email,
-            "route": route,
-            "target_price": int(item["target_price"]),
-            "currency": item.get("currency", "TWD"),
-            "subscription_status": "cancelled",
-            "current_period_end": end,
-            "updated_at": now.isoformat(),
-        },
+        public_subscription(
+            {
+                **item,
+                "subscription_status": "cancelled",
+                "current_period_end": end,
+                "updated_at": now.isoformat(),
+            }
+        ),
     )

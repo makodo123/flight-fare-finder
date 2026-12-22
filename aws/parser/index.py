@@ -5,17 +5,19 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import boto3
 from boto3.dynamodb.conditions import Attr
+from botocore.exceptions import ClientError
 
 
 QUEUE_URL = os.environ["QUEUE_URL"]
 SUBSCRIPTIONS_TABLE = os.environ.get("SUBSCRIPTIONS_TABLE", "subscriptions")
 SECRET_ID = os.environ.get("TRAVELPAYOUTS_SECRET_ID", "flight/travelpayouts")
 USER_AGENT = "Mozilla/5.0 (compatible; flight-notifier/1.0)"
+TAIPEI_TZ = timezone(timedelta(hours=8))
 
 _dynamodb = boto3.resource("dynamodb")
 _subscriptions = _dynamodb.Table(SUBSCRIPTIONS_TABLE)
@@ -24,7 +26,8 @@ _secrets = boto3.client("secretsmanager")
 
 
 def next_month() -> str:
-    today = date.today()
+    # Lambda runs in UTC; "next month" is promised from the user's point of view.
+    today = datetime.now(TAIPEI_TZ).date()
     year = today.year + (today.month == 12)
     month = 1 if today.month == 12 else today.month + 1
     return f"{year:04d}-{month:02d}"
@@ -51,7 +54,7 @@ def fetch_cheapest(origin: str, destination: str, month: str, token: str, curren
         print(f"Travelpayouts {currency.upper()} request skipped: {type(error).__name__}")
         return None
 
-    offers = payload.get("data", {}).get(destination, {}) if payload.get("success") else {}
+    offers = (payload.get("data") or {}).get(destination) if payload.get("success") else None
     if not offers:
         return None
 
@@ -83,15 +86,28 @@ def is_eligible(subscriber: dict) -> bool:
     if status == "cancelled":
         try:
             end = datetime.fromisoformat(str(subscriber.get("current_period_end", "")).replace("Z", "+00:00"))
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
         except ValueError:
             end = datetime.min.replace(tzinfo=timezone.utc)
         if end >= datetime.now(timezone.utc):
             return True
-        _subscriptions.update_item(
-            Key={"email": subscriber["email"], "route": subscriber["route"]},
-            UpdateExpression="SET subscription_status=:expired, updated_at=:now",
-            ExpressionAttributeValues={":expired": "expired", ":now": datetime.now(timezone.utc).isoformat()},
-        )
+        try:
+            _subscriptions.update_item(
+                Key={"email": subscriber["email"], "route": subscriber["route"]},
+                UpdateExpression="SET subscription_status=:expired, updated_at=:now",
+                # The scan may be stale: never expire a route that was paid for
+                # again in the meantime.
+                ConditionExpression="subscription_status = :cancelled",
+                ExpressionAttributeValues={
+                    ":expired": "expired",
+                    ":cancelled": "cancelled",
+                    ":now": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
     return False
 
 

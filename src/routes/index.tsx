@@ -11,12 +11,12 @@ const features = [
     zh: {
       title: "盯緊熱門航線",
       label: "持續追蹤航線",
-      body: "持續監控台北出發的熱門航線（東京、首爾），自動抓取最低票價。",
+      body: "持續監控台北出發的熱門航線（東京、首爾、倫敦），自動抓取最低票價。",
     },
     en: {
       title: "Always-on route watching",
       label: "Route monitoring",
-      body: "We continuously monitor popular routes from Taipei to find the lowest fare.",
+      body: "We continuously monitor popular routes from Taipei (Tokyo, Seoul and London) to find the lowest fare.",
     },
   },
   {
@@ -24,21 +24,21 @@ const features = [
     zh: {
       title: "達標自動通知",
       label: "目標價 Email 通知",
-      body: "低於你設定的目標價，就寄 Email 提醒你，附上立即訂購連結。",
+      body: "票價達到或低於你設定的目標價，就寄 Email 提醒你，附上立即訂購連結。",
     },
     en: {
       title: "Target-price email alerts",
       label: "Email alerts",
-      body: "When a fare meets your target, we email you an alert with a booking link.",
+      body: "When a fare drops to or below your target, we email you an alert with a booking link.",
     },
   },
   {
     icon: XCircle,
-    zh: { title: "隨時取消", label: "沒有綁約", body: "不想再追蹤時，可以隨時停止，沒有綁約。" },
+    zh: { title: "隨時取消", label: "沒有綁約", body: "月訂閱制，不想用隨時停，沒有綁約。" },
     en: {
       title: "Cancel anytime",
       label: "No lock-in",
-      body: "Stop tracking whenever you like, with no long-term commitment.",
+      body: "A monthly subscription you can stop whenever you like, with no long-term commitment.",
     },
   },
 ];
@@ -48,27 +48,27 @@ export default function Landing() {
   const isChinese = locale === "zh-TW";
   const copy = isChinese
     ? {
-        signal: "TPE／即時票價訊號",
+        signal: "TPE／票價監控中",
         signIn: "登入",
-        eyebrow: "台北出發 · 東京／首爾",
+        eyebrow: "台北出發 · 東京／首爾／倫敦",
         subtitle: "設定航線與目標價，機票降價就通知你",
-        body: "設定航線與目標價；票價降至你的預算時，我們會寄送 Email 通知。",
+        body: "不必天天查票價。只要下個月的票價降到你的預算內，我們就寄 Email 告訴你。",
         routeWatch: "航線追蹤",
-        live: "即時",
+        live: "監控中",
         priceSignal: "票價訊號",
         preview: "追蹤下一個值得把握的好票價。",
         kicker: "海平面下的訊號",
-        title: "一個安靜訊號，迎來更好的起飛時機。",
-        footer: "持續看著天際線。",
+        title: "安靜守候，等到好價再起飛。",
+        footer: "替你留意每一次降價。",
       }
     : {
-        signal: "TPE / live fare signal",
+        signal: "TPE / watching fares",
         signIn: "Sign in",
-        eyebrow: "Departing Taipei · Tokyo / Seoul",
+        eyebrow: "Departing Taipei · Tokyo / Seoul / London",
         subtitle: "Set a route and target fare. We’ll notify you when prices drop.",
-        body: "Set a route and a target price — we email you when the fare drops. Follow the signal, then take off.",
+        body: "No more checking fares every day. When next month’s fare falls within your budget, we’ll email you.",
         routeWatch: "Route watch",
-        live: "Live",
+        live: "Watching",
         priceSignal: "Price signal",
         preview: "Watch the horizon for a fare worth catching.",
         kicker: "The signal beneath the surface",
@@ -120,7 +120,7 @@ export default function Landing() {
               </Reveal>
 
               <Reveal delay={180}>
-                <div className="hero-orbit-card" aria-label="Live route signal preview">
+                <div className="hero-orbit-card">
                   <div className="orbit-card-top">
                     <span>{copy.routeWatch}</span>
                     <strong>{copy.live}</strong>
@@ -129,7 +129,7 @@ export default function Landing() {
                     <div className="orbit-globe">✦</div>
                   </div>
                   <div className="orbit-card-bottom">
-                    <span>TPE / NRT</span>
+                    <span>TPE / TYO</span>
                     <span>{copy.priceSignal}</span>
                   </div>
                   <div className="signal-line" />
@@ -156,10 +156,10 @@ export default function Landing() {
                     <div className="feature-icon">
                       <f.icon className="size-5" />
                     </div>
-                    <h2>
+                    <h3>
                       {isChinese ? f.zh.title : f.en.title}
                       <span>{isChinese ? f.zh.label : f.en.label}</span>
-                    </h2>
+                    </h3>
                     <p className="mt-3 text-sm">{isChinese ? f.zh.body : f.en.body}</p>
                   </article>
                 </Reveal>

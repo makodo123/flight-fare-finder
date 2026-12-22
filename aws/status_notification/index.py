@@ -5,7 +5,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -13,12 +13,24 @@ from boto3.dynamodb.conditions import Key
 
 HISTORY_TABLE = os.environ.get("HISTORY_TABLE", "notification_history")
 RESEND_SECRET_ID = os.environ.get("RESEND_SECRET_ID", "flight/resend")
+TAIPEI_TZ = timezone(timedelta(hours=8))
 _history = boto3.resource("dynamodb").Table(HISTORY_TABLE)
 _secrets = boto3.client("secretsmanager")
 
 
 def route_label(route):
     return {"TPE-TYO": "台北 → 東京", "TPE-SEL": "台北 → 首爾", "TPE-LON": "台北 → 倫敦"}.get(route, route)
+
+
+def display_date(value):
+    """Turn a stored UTC timestamp into the calendar date in Taipei."""
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return str(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(TAIPEI_TZ).strftime("%Y/%m/%d")
 
 
 def already_sent(pk):
@@ -69,7 +81,7 @@ def handler(event, _context):
         if already_sent(pk):
             continue
         label = html.escape(route_label(route))
-        end = html.escape(str(message.get("current_period_end", "")))
+        end = html.escape(display_date(message.get("current_period_end", "")))
         if event_type == "welcome":
             subject = f"歡迎訂閱 Flight Price Notifier ✈️ ({route})"
             html_body = f"""<!doctype html>
@@ -78,7 +90,7 @@ def handler(event, _context):
     <h1 style="margin:0 0 24px;font-size:26px;">訂閱成功！Welcome aboard ✈️</h1>
     <p style="font-size:16px;line-height:1.7;">你已成功訂閱 <strong>{label}</strong> 航線的降價通知。當票價達到你的目標價，我們會立刻寄信通知你。</p>
     <p style="font-size:16px;line-height:1.7;">You're now subscribed to price-drop alerts for <strong>{label}</strong>. We'll email you the moment the fare hits your target.</p>
-    <p style="font-size:16px;line-height:1.7;">隨時可在會員中心取消訂閱。</p>
+    <p style="font-size:16px;line-height:1.7;">你可以隨時在「我的航線」頁面取消訂閱。</p>
     <p style="margin:28px 0 0;color:#6b7280;font-size:13px;">訂閱有效至：{end}</p>
   </main>
 </body></html>"""
@@ -87,12 +99,12 @@ def handler(event, _context):
                 f"你已成功訂閱 {route_label(route)} 航線的降價通知。當票價達到你的目標價，我們會立刻寄信通知你。\n\n"
                 f"You're now subscribed to price-drop alerts for {route_label(route)}. "
                 "We'll email you the moment the fare hits your target.\n\n"
-                f"隨時可在會員中心取消訂閱。\n訂閱有效至：{end}"
+                f"你可以隨時在「我的航線」頁面取消訂閱。\n訂閱有效至：{end}"
             )
         else:
             subject = f"{route_label(route)} 訂閱已取消"
-            html_body = f"<h1>訂閱已取消</h1><p>{label} 將持續有效至：{end}</p>"
-            text_body = f"{route_label(route)} 訂閱已取消，將持續有效至：{end}"
+            html_body = f"<h1>訂閱已取消</h1><p>{label} 的降價通知會持續到 {end}，之後不會再扣款。</p>"
+            text_body = f"{route_label(route)} 訂閱已取消。降價通知會持續到 {end}，之後不會再扣款。"
         if send_email(secret, email, subject, html_body, text_body):
             _history.put_item(Item={"pk": pk, "sent_at": datetime.now(timezone.utc).isoformat(), "email": email, "route": route, "event_type": event_type})
     return {"ok": True}

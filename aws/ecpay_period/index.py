@@ -5,8 +5,18 @@ import os
 from datetime import datetime, timezone
 
 import boto3
+from botocore.exceptions import ClientError
 
-from ecpay.shared import callback_response, form_params, load_secret, period_end, secret_merchant_id, valid_check_mac
+from ecpay.shared import (
+    callback_response,
+    find_subscription,
+    form_params,
+    is_condition_failure,
+    load_secret,
+    period_end,
+    secret_merchant_id,
+    valid_check_mac,
+)
 
 
 TABLE_NAME = os.environ.get("TABLE_NAME", "subscriptions")
@@ -15,20 +25,6 @@ STATUS_QUEUE_URL = os.environ.get("STATUS_QUEUE_URL", "")
 _table = boto3.resource("dynamodb").Table(TABLE_NAME)
 _sqs = boto3.client("sqs")
 _secrets = boto3.client("secretsmanager")
-
-
-def find_subscription(params):
-    email = str(params.get("CustomField1", "")).strip().lower()
-    route = str(params.get("CustomField2", "")).strip().upper()
-    if email and route:
-        item = _table.get_item(Key={"email": email, "route": route}).get("Item")
-        if item:
-            return item
-    trade_no = params.get("MerchantTradeNo")
-    for item in _table.scan().get("Items", []):
-        if item.get("merchant_trade_no") == trade_no:
-            return item
-    return None
 
 
 def handler(event, _context):
@@ -42,7 +38,7 @@ def handler(event, _context):
     ):
         print("ECPay period ignored: validation or payment status did not pass")
         return callback_response()
-    item = find_subscription(params)
+    item = find_subscription(_table, params)
     if not item:
         return callback_response()
 
@@ -52,11 +48,25 @@ def handler(event, _context):
     ended = exec_times > 0 and successful_times >= exec_times
     new_status = "expired" if ended else "active"
     end = item.get("current_period_end") if ended else period_end(now)
-    _table.update_item(
-        Key={"email": item["email"], "route": item["route"]},
-        UpdateExpression="SET subscription_status=:status, current_period_end=:end, updated_at=:now",
-        ExpressionAttributeValues={":status": new_status, ":end": end, ":now": now.isoformat()},
-    )
+    trade_no = str(params.get("MerchantTradeNo") or item.get("merchant_trade_no", ""))
+    try:
+        _table.update_item(
+            Key={"email": item["email"], "route": item["route"]},
+            UpdateExpression="SET subscription_status=:status, current_period_end=:end, updated_at=:now",
+            # A late retry must not revive an agreement the user cancelled.
+            ConditionExpression="attribute_not_exists(cancelled_trade_no) OR cancelled_trade_no <> :trade_no",
+            ExpressionAttributeValues={
+                ":status": new_status,
+                ":end": end,
+                ":now": now.isoformat(),
+                ":trade_no": trade_no,
+            },
+        )
+    except ClientError as error:
+        if not is_condition_failure(error):
+            raise
+        print("ECPay period ignored: this agreement was already cancelled")
+        return callback_response()
     if new_status == "active" and STATUS_QUEUE_URL:
         _sqs.send_message(
             QueueUrl=STATUS_QUEUE_URL,
@@ -65,7 +75,7 @@ def handler(event, _context):
                     "event_type": "welcome",
                     # TotalSuccessTimes is stable for retries of the same
                     # renewal and advances for each successfully paid period.
-                    "notification_id": f"{item.get('merchant_trade_no', '')}-{successful_times}",
+                    "notification_id": f"{trade_no}-{successful_times}",
                     "email": item["email"],
                     "route": item["route"],
                     "target_price": int(item["target_price"]),

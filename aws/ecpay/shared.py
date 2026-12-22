@@ -4,7 +4,6 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import urllib.parse
 from calendar import monthrange
 from datetime import datetime, timezone
@@ -29,6 +28,19 @@ def ecpay_url_encode(value):
     for source, target in replacements.items():
         encoded = encoded.replace(source, target)
     return encoded
+
+
+def assert_signable(params):
+    """Reject values that could change the meaning of a signed ECPay message.
+
+    CheckMacValue hashes one "key=value&key=value" string, so a "&" or "=" in a
+    value is indistinguishable from a separator. Signing such a value would let
+    its author split it into other fields (for example RtnCode=1) and replay our
+    own signature as a paid callback.
+    """
+    for key, value in params.items():
+        if any(char in str(value) for char in "&=\r\n"):
+            raise ValueError(f"unsafe character in ECPay field {key}")
 
 
 def check_mac_value(params, secret):
@@ -64,6 +76,55 @@ def form_params(event):
     return {key: values[-1] if values else "" for key, values in parsed.items()}
 
 
+def json_body(event):
+    """Return the JSON object in a request, or raise ValueError."""
+    payload = json.loads(request_body(event) or "{}")
+    if not isinstance(payload, dict):
+        raise ValueError("a JSON object is required")
+    return payload
+
+
+def public_subscription(item):
+    """Only the fields the browser needs, with DynamoDB Decimals made JSON-safe."""
+    result = {
+        "email": item["email"],
+        "route": item["route"],
+        "target_price": int(item["target_price"]),
+        "currency": item.get("currency", "TWD"),
+    }
+    for key in ("subscription_status", "current_period_end", "updated_at"):
+        if item.get(key):
+            result[key] = item[key]
+    return result
+
+
+def find_subscription(table, params):
+    """Find the subscription an authenticated ECPay callback belongs to."""
+    email = str(params.get("CustomField1", "")).strip().lower()
+    route = str(params.get("CustomField2", "")).strip().upper()
+    if email and route:
+        item = table.get_item(Key={"email": email, "route": route}).get("Item")
+        if item:
+            return item
+    trade_no = params.get("MerchantTradeNo")
+    if not trade_no:
+        return None
+    scan_kwargs = {}
+    while True:
+        page = table.scan(**scan_kwargs)
+        for item in page.get("Items", []):
+            if item.get("merchant_trade_no") == trade_no:
+                return item
+        if "LastEvaluatedKey" not in page:
+            return None
+        scan_kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def is_condition_failure(error):
+    """True when a DynamoDB ConditionExpression rejected a write."""
+    return error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
 def json_response(status, payload):
     return {
         "statusCode": status,
@@ -92,7 +153,3 @@ def add_months(value):
 
 def period_end(now=None):
     return add_months(now or datetime.now(timezone.utc)).isoformat()
-
-
-def status_queue_url():
-    return os.environ.get("STATUS_QUEUE_URL", "")

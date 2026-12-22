@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { Navigate, Outlet, useLocation } from "react-router-dom";
-import type { User } from "@supabase/supabase-js";
+import { isAuthRetryableFetchError, type User } from "@supabase/supabase-js";
 
+import { useLanguage } from "@/lib/language";
 import { supabase } from "@/integrations/supabase/client";
 
 export default function ProtectedRoute() {
   const location = useLocation();
+  const { locale } = useLanguage();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -14,6 +16,9 @@ export default function ProtectedRoute() {
 
     void supabase.auth.getUser().then(({ data, error }) => {
       if (!mounted) return;
+      // An unreachable auth server says nothing about the session. Dropping the
+      // user here would bounce between /app and /sign-in, which still sees it.
+      if (error && isAuthRetryableFetchError(error)) return;
       setUser(error ? null : data.user);
       setLoading(false);
     });
@@ -33,7 +38,13 @@ export default function ProtectedRoute() {
   }, []);
 
   if (loading) {
-    return <div className="min-h-screen bg-background" aria-busy="true" />;
+    return (
+      <div className="grid min-h-screen place-items-center bg-background" aria-busy="true">
+        <p className="text-sm text-muted-foreground" role="status">
+          {locale === "zh-TW" ? "載入中…" : "Loading…"}
+        </p>
+      </div>
+    );
   }
 
   if (!user) {

@@ -5,7 +5,9 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-sans: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-sans:
+    "Avenir Next", "Segoe UI", "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", ui-sans-serif,
+    system-ui, sans-serif;
   --animate-fade-up: fade-up 0.7s cubic-bezier(0.16, 1, 0.3, 1) both;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
@@ -254,15 +256,37 @@
     color 160ms ease;
 }
 
-.language-option:hover,
-.language-option:focus-visible {
+.language-option:hover {
   color: var(--color-foreground);
-  outline: none;
+}
+
+.language-option:focus-visible {
+  outline: 2px solid var(--color-foreground);
+  outline-offset: -3px;
+  border-radius: 999px;
+}
+
+.header-cta:focus-visible,
+.solar-button:focus-visible,
+.quiet-button:focus-visible {
+  outline: 2px solid var(--color-foreground);
+  outline-offset: 2px;
+}
+
+.quiet-button {
+  border: 1px solid oklch(0.95 0.04 84 / 28%);
+  border-radius: 999px;
+  color: oklch(0.86 0.03 210);
+  font-weight: 700;
 }
 
 .language-option.is-active {
   background: oklch(0.79 0.13 73 / 88%);
   color: var(--color-primary-foreground);
+}
+
+.language-option.is-active:focus-visible {
+  outline-color: var(--color-primary-foreground);
 }
 
 .hero-surface {
@@ -279,7 +303,7 @@
       oklch(0.08 0.035 225 / 48%) 100%
     ),
     linear-gradient(180deg, oklch(0.08 0.035 225 / 20%), oklch(0.08 0.035 225 / 72%) 100%),
-    url("/dolphins-earth-hero.png");
+    url("/dolphins-earth-hero.webp");
   background-position:
     center,
     center,
@@ -518,6 +542,12 @@
   line-height: 1;
 }
 
+/* Tight Latin tracking makes full-width characters overlap. */
+.section-title:lang(zh) {
+  letter-spacing: 0;
+  line-height: 1.25;
+}
+
 .feature-card {
   position: relative;
   overflow: hidden;
@@ -569,13 +599,13 @@
   color: var(--color-primary);
 }
 
-.feature-card h2 {
+.feature-card h3 {
   font-size: 1.08rem;
   font-weight: 750;
   letter-spacing: -0.02em;
 }
 
-.feature-card h2 span {
+.feature-card h3 span {
   display: block;
   margin-top: 0.3rem;
   color: oklch(0.75 0.04 210);
@@ -602,7 +632,7 @@
   background-image:
     linear-gradient(90deg, oklch(0.07 0.035 225 / 87%), oklch(0.07 0.035 225 / 68%)),
     linear-gradient(180deg, oklch(0.07 0.03 225 / 38%), oklch(0.07 0.03 225 / 90%)),
-    url("/dolphins-earth-hero.png");
+    url("/dolphins-earth-hero.webp");
   background-position: center, center, center;
   background-size: cover, cover, cover;
 }
@@ -775,6 +805,16 @@
   font-size: 0.85rem;
 }
 
+.dashboard-message.is-error {
+  border-color: oklch(0.7 0.17 25 / 55%);
+  background: oklch(0.64 0.2 25 / 14%);
+  color: oklch(0.88 0.07 25);
+}
+
+.route-target[aria-invalid="true"] {
+  border-color: oklch(0.7 0.17 25);
+}
+
 .user-signal {
   display: inline-flex;
   align-items: center;
@@ -856,5 +896,31 @@
 
   .auth-card {
     padding: 1.45rem;
+  }
+}
+
+/* Comfortable tap targets on touch screens. */
+@media (pointer: coarse) {
+  .language-option,
+  .header-cta,
+  .solar-button,
+  .quiet-button {
+    min-height: 2.75rem;
+  }
+
+  .auth-back,
+  .auth-switch {
+    padding-block: 0.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
